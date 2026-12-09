@@ -719,23 +719,60 @@ function mkCardEl(sgSrc, plSrc, isVerb){
   return d;
 }
 
+// Lecture tolérante du JSON renvoyé par l'IA (virgules en trop, texte autour, réponse coupée)
+function _parseJSONLoose(raw){
+  const t=(raw||'').replace(/```json/gi,'').replace(/```/g,'').trim();
+  const a=t.indexOf('['), b=t.lastIndexOf(']');
+  const o1=t.indexOf('{'), o2=t.lastIndexOf('}');
+  const tries=[];
+  if(a>=0&&b>a) tries.push(t.slice(a,b+1));
+  if(o1>=0&&o2>o1) tries.push(t.slice(o1,o2+1));
+  const fixes=[x=>x, x=>x.replace(/,\s*([}\]])/g,'$1'), x=>x.replace(/,\s*([}\]])/g,'$1').replace(/[“”]/g,'"')];
+  for(const s of tries) for(const f of fixes){ try{return JSON.parse(f(s));}catch(e){} }
+  // réponse coupée : récupérer les objets complets
+  const out=[];
+  for(const s of (t.match(/\{[^{}]*\}/g)||[])){ try{out.push(JSON.parse(s.replace(/,\s*\}/g,'}')));}catch(e){} }
+  if(out.length) return out;
+  throw new Error('JSON invalide');
+}
+async function _askList(prompt, ak){
+  let last;
+  for(let n=0;n<3;n++){
+    try{
+      const raw=await llmCall(prompt, ak);
+      let d=_parseJSONLoose(raw);
+      if(!Array.isArray(d)) d=Object.values(d).find(Array.isArray)||[];
+      d=d.filter(x=>x&&typeof x==='object');
+      if(d.length>=3) return d;
+      last=new Error('réponse trop courte');
+    }catch(e){
+      if(/HTTP|Relais|Albert|modèle/i.test(e.message||'')) throw e; // erreur réseau : inutile de réessayer
+      last=e;
+    }
+  }
+  throw new Error('Réponse de l\'IA illisible après 3 essais. Réessayez.');
+}
+
 async function buildTheme(theme, ak){
   tprog('Connexion à l\'IA…'); tstep('words','running');
 
-  const prompt=`Pour le thème scolaire "${theme}", génère des mots français pour cartes flash (élèves 6-11 ans).
-RÉPONDS UNIQUEMENT avec du JSON valide, sans markdown, sans texte autour :
-{"personnages":[{"sg":"X","pl":"X","emoji":"🙂"},{"sg":"X","pl":"X","emoji":"🙂"},{"sg":"X","pl":"X","emoji":"🙂"},{"sg":"X","pl":"X","emoji":"🙂"},{"sg":"X","pl":"X","emoji":"🙂"},{"sg":"X","pl":"X","emoji":"🙂"}],"verbes":[{"infinitif":"X","je":"X","tu":"X","il":"X","nous":"X","vous":"X","ils":"X","emoji":"🙂"},{"infinitif":"X","je":"X","tu":"X","il":"X","nous":"X","vous":"X","ils":"X","emoji":"🙂"},{"infinitif":"X","je":"X","tu":"X","il":"X","nous":"X","vous":"X","ils":"X","emoji":"🙂"},{"infinitif":"X","je":"X","tu":"X","il":"X","nous":"X","vous":"X","ils":"X","emoji":"🙂"},{"infinitif":"X","je":"X","tu":"X","il":"X","nous":"X","vous":"X","ils":"X","emoji":"🙂"},{"infinitif":"X","je":"X","tu":"X","il":"X","nous":"X","vous":"X","ils":"X","emoji":"🙂"}],"lieux":[{"sg":"X","pl":"X","emoji":"🙂"},{"sg":"X","pl":"X","emoji":"🙂"},{"sg":"X","pl":"X","emoji":"🙂"},{"sg":"X","pl":"X","emoji":"🙂"},{"sg":"X","pl":"X","emoji":"🙂"},{"sg":"X","pl":"X","emoji":"🙂"}]}
-Remplace tous les "X" par des mots liés à "${theme}". Exactement 6 entrées par catégorie. Pour "verbes" : "infinitif"=forme infinitive, puis les 6 formes au présent SANS pronom ("je":"tape" PAS "je tape", "tu":"tapes" PAS "tu tapes", etc.). Les clés "sg" et "pl" ne doivent PAS être utilisées. "emoji" = un seul emoji représentatif.`;
+  const ex = 'Ne recopie pas l\'exemple, utilise uniquement des mots liés au thème "'+theme+'". ';
+  const base = 'Thème : "'+theme+'". Cartes de lecture pour élèves de CP/CE1. Réponds UNIQUEMENT par un tableau JSON valide de 6 objets, sans texte autour, sans markdown. ';
 
-  const raw = await llmCall(prompt, ak);
+  tprog('Personnages…');
+  const lstPerso = await _askList(base+
+    '6 personnages (métiers, habitants, créatures) du thème. Chaque objet : {"sg":"mot au singulier","pl":"mot au pluriel","emoji":"un seul emoji"}. Exemple pour le thème ferme : [{"sg":"fermier","pl":"fermiers","emoji":"👨‍🌾"},{"sg":"vache","pl":"vaches","emoji":"🐄"}]. '+ex, ak);
+
+  tprog('Verbes…');
+  const lstVerbes = await _askList(base+
+    '6 verbes d\'action du thème. Chaque objet : {"infinitif":"chanter","je":"chante","tu":"chantes","il":"chante","nous":"chantons","vous":"chantez","ils":"chantent","emoji":"un seul emoji"}. Les formes conjuguées au présent sont SANS pronom ("chante" et non "je chante"). '+ex, ak);
+
+  tprog('Lieux…');
+  const lstLieux = await _askList(base+
+    '6 lieux du thème. Chaque objet : {"sg":"mot au singulier","pl":"mot au pluriel","emoji":"un seul emoji"}. Exemple pour le thème ferme : [{"sg":"étable","pl":"étables","emoji":"🏚️"},{"sg":"champ","pl":"champs","emoji":"🌾"}]. '+ex, ak);
+
   tstep('words','done'); tstep('cards','running'); tprog('Création des cartes…');
-
-  let data;
-  try{
-    const clean=raw.replace(/```json\n?/g,'').replace(/```\n?/g,'').trim();
-    const m=clean.match(/\{[\s\S]*\}/);
-    data=JSON.parse(m?m[0]:clean);
-  }catch(e){ throw new Error('Format JSON invalide. Réessayez.'); }
+  const data = {personnages:lstPerso, verbes:lstVerbes, lieux:lstLieux};
 
   const container=document.getElementById('theme-cards-container');
   container.innerHTML='';
